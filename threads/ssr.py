@@ -13,7 +13,7 @@ The data objects are byte-for-byte what the matching GraphQL query returns,
 so the same parsers read both.
 """
 import html as html_lib
-import json
+import fastjson
 import re
 
 # Attribute order / data-content-len are not relied on: only the data-sjs
@@ -49,7 +49,7 @@ def prefetched(html):
     out = {}
     for match in _SCRIPT_RE.finditer(html or ""):
         try:
-            blob = json.loads(match.group(1))
+            blob = fastjson.loads(match.group(1))
         except ValueError:
             continue
         _walk(blob, out)
@@ -65,8 +65,8 @@ PAGE_ATTEMPTS = 3
 
 
 def load(path, *, label, required):
-    """GET a page -> (prefetched data, html) once `required` (a query name)
-    is among its preloaded results.
+    """GET a page -> (prefetched data, html) once `required` (a query name,
+    or a tuple of them) is among its preloaded results.
 
     Unknown posts / users never get here (fetch.get_page turns their
     redirects into a 404) and an unknown tag still ships an empty result, so
@@ -74,11 +74,13 @@ def load(path, *, label, required):
     seen once in ~40 post-page fetches on 2026-09-21, not reproducible — and
     is re-fetched on a fresh session instead of being reported as empty."""
     from .fetch import ThreadsUpstreamError, _drop_session, dump_debug, get_page
+    names = (required,) if isinstance(required, str) else tuple(required)
     for _ in range(PAGE_ATTEMPTS):
         html, _final = get_page(path, label=label)
         data = prefetched(html)
-        if data.get(required) is not None:
+        missing = [name for name in names if data.get(name) is None]
+        if not missing:
             return data, html
-        dump_debug("page_without_" + required, html)
+        dump_debug("page_without_" + missing[0], html)
         _drop_session()
     raise ThreadsUpstreamError(f"{label}: the page came back without its data {PAGE_ATTEMPTS} times")

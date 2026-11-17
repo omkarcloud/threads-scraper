@@ -67,32 +67,14 @@ from datetime import datetime, timezone
 from urllib.parse import parse_qs, urlparse
 
 from . import refs
+from scraper_utils.values import as_dict as _dict, as_list as _list, to_int
+from scraper_utils.text import trimmed as clean
+from scraper_utils.dates import epoch_utc as iso_utc
 
 MEDIA_TYPES = {19: "text", 1: "image", 2: "video", 8: "carousel", 18: "repost"}
 
 
 # ---- scalars ---------------------------------------------------------------------------
-
-def clean(value):
-    """Whitespace-trimmed string, or None for empty / non-strings."""
-    if value is None or isinstance(value, (dict, list, bool)):
-        return None
-    text = str(value).strip()
-    return text or None
-
-
-def to_int(value):
-    if value is None or isinstance(value, bool):
-        return None
-    if isinstance(value, int):
-        return value
-    if isinstance(value, float):
-        return int(value)
-    text = str(value).strip().replace(",", "")
-    try:
-        return int(text)
-    except ValueError:
-        return None
 
 
 def to_bool(value):
@@ -112,25 +94,6 @@ def to_id(value):
         return None
     text = str(value).strip()
     return text or None
-
-
-def iso_utc(epoch):
-    """Epoch seconds -> 2026-09-17T14:27:44Z."""
-    seconds = to_int(epoch)
-    if not seconds:
-        return None
-    try:
-        return datetime.fromtimestamp(seconds, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    except (OverflowError, OSError, ValueError):
-        return None
-
-
-def _dict(value):
-    return value if isinstance(value, dict) else {}
-
-
-def _list(value):
-    return value if isinstance(value, list) else []
 
 
 def unwrap_link(url):

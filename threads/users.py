@@ -11,6 +11,10 @@ LOOKUP_TTL seconds so a paging client does not pay for it on every page.
 Tabs page with opaque cursors (`cursor` in, `next_cursor` out). Page sizes
 are fixed server-side whatever `first` asks for: 25 threads for threads and
 replies, 15 for media (probed 2026-09-21 with first=50/100).
+
+2026-10-12: the media tab stopped clamping and now REJECTS first > 15 with the
+bare "execution error" (first=15 ok, 16+ fails; threads/replies/reposts still
+take 25/50), which took /users/media down -> per-tab PAGE_SIZES.
 """
 import threading
 import time
@@ -29,6 +33,8 @@ TAB_QUERIES = {
     "reposts": "BarcelonaProfileRepostsTabRefetchableDirectQuery",
 }
 PAGE_SIZE = 25
+# 2026-10-12: media errors above 15 (see the module docstring).
+PAGE_SIZES = {"media": 15}
 INVALID_CURSOR = "invalid cursor: pass the next_cursor value from the previous page unchanged"
 
 
@@ -92,7 +98,7 @@ def _tab(user, tab, cursor):
     uid = str(raw_user.get("pk") or raw_user.get("id"))
     try:
         data = graphql(TAB_QUERIES[tab], retry_execution_errors=not cursor, userID=uid, after=cursor,
-                       before=None, first=PAGE_SIZE, last=None, allow_page_info_for_lox_user=True)
+                       before=None, first=PAGE_SIZES.get(tab, PAGE_SIZE), last=None, allow_page_info_for_lox_user=True)
     except ThreadsExecutionError:
         if cursor:
             raise ThreadsBadRequest(INVALID_CURSOR)

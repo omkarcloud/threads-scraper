@@ -30,5 +30,15 @@ def threads_proxy():
     return os.environ.get("THREADS_PROXY") or None
 
 
-def threads_fallback_proxy():
+def threads_fallback_proxy(*args, **kwargs):
     return None
+
+
+# ---- added by the sync: defaults for a direct run ----
+def gateway_exit(exit=None):
+    return None
+
+
+def threads_fallback_exits():
+    return ()
+

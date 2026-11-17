@@ -7,19 +7,32 @@ id or threads.com post link — the shortcode decodes to the id locally).
 Details, media and related come from the logged-out GraphQL. Replies and
 parent posts do NOT: logged out, BarcelonaPostPageDownwardQuery and
 UpwardQuery answer `direct_replies` / `containing_thread` as null, while the
-post page itself is server-rendered with both preloaded (first 8 direct
+post page itself is server-rendered with both preloaded (~10 direct
 replies, the author's self-thread, pinned replies, the chain of parent
 posts). So those two read the page (`/t/<code>`, which redirects to the
-canonical `/@user/post/<code>`). More replies than the page preloads need a
-logged-in session — the site shows "Log in to see more replies" — so the
-replies endpoint reports `has_more` but no cursor.
+canonical `/@user/post/<code>`). The paging query behind the page's
+end_cursor (BarcelonaPostPageDirectRepliesRefetchQuery) is null logged out
+too, so there is no cursor to hand out.
+
+Replies therefore merge the page's reply-list variants (the site's own
+?sort_order= / ?filter_type= links, probed 2026-09-28):
+  default              top replies, ~10
+  filter unreplied_to  top replies the author has not answered, ~30 — the
+                       default list extended in the same order, minus any
+                       reply the author answered (the default page has those)
+  sort recent          newest ~10, disjoint from top on busy posts
+That is ~30-40 distinct replies on a post with hundreds, vs 9 from the
+default page alone. Other sorts (recent_with_ranking, top_liked_with_ranking,
+hybrid) preload nothing logged out; people_you_follow = the default.
 """
 from . import parsers as P
 from . import refs
-from .fetch import ThreadsNotFound, graphql
+from .fetch import ThreadsNotFound, ThreadsUpstreamError, graphql, run_parallel
 from .ssr import load
 
 RELATED_OWNER_POSTS = 10
+DOWNWARD = "BarcelonaPostPageDownwardQuery"
+EXTRA_REPLY_PAGES = ("?filter_type=unreplied_to", "?sort_order=recent")
 
 
 def _target(post):
@@ -76,40 +89,66 @@ def get_related(post):
     }
 
 
-def _page(post):
+def _page(post, query="", required=("BarcelonaPostPageTargetQuery",)):
     code = refs.id_to_code(post)
-    data, _ = load(f"/t/{code}", label=f"post {code}", required="BarcelonaPostPageTargetQuery")
+    data, _ = load(f"/t/{code}{query}", label=f"post {code}", required=required)
     target = (data.get("BarcelonaPostPageTargetQuery") or {}).get("media")
     if not isinstance(target, dict) or not target.get("pk"):
         raise ThreadsNotFound(f"post {code} not found")
     return data, target
 
 
+def _downward(data):
+    return ((data.get(DOWNWARD) or {}).get("media") or {}).get("text_post_app_info") or {}
+
+
+def _reply_threads(connection):
+    out = []
+    for edge in (connection or {}).get("edges") or []:
+        posts = P.thread_view_posts((edge or {}).get("node"))
+        if posts:
+            out.append({"id": posts[0]["id"], "posts": posts, "parent_post_unavailable_reason": None})
+    return out
+
+
+def _extra_replies(post, query):
+    """One more reply-list variant of the page -> its direct_replies
+    connection, or None when it cannot be fetched (the default page already
+    answered, so a failed variant only shortens the list)."""
+    try:
+        data, _ = _page(post, query, required=("BarcelonaPostPageTargetQuery", DOWNWARD))
+    except ThreadsUpstreamError:
+        return None
+    # a variant that preloaded no reply list says nothing about has_more
+    return _downward(data).get("direct_replies") or None
+
+
 def get_replies(post):
-    """The post's direct replies as the page shows them logged out (the
-    first ~8, each with the reply chain the site expands under it), plus
-    pinned replies and the author's self-thread continuation."""
-    data, target = _page(post)
-    info = ((data.get("BarcelonaPostPageDownwardQuery") or {}).get("media") or {}).get("text_post_app_info") or {}
-    direct = info.get("direct_replies") or {}
-    replies = []
-    for edge in direct.get("edges") or []:
-        posts = P.thread_view_posts((edge or {}).get("node"))
-        if posts:
-            replies.append({"id": posts[0]["id"], "posts": posts, "parent_post_unavailable_reason": None})
-    pinned = []
-    for edge in (info.get("pinned_replies") or {}).get("edges") or []:
-        posts = P.thread_view_posts((edge or {}).get("node"))
-        if posts:
-            pinned.append({"id": posts[0]["id"], "posts": posts, "parent_post_unavailable_reason": None})
-    _, has_more = P.page_info(direct)
+    """The post's direct replies as the page shows them logged out, each
+    with the reply chain the site expands under it: the default page's top
+    replies, then the rest of the "unreplied" top list, then the newest
+    replies not already included (~30-40 on a busy post). Plus pinned
+    replies and the author's self-thread continuation."""
+    pages = run_parallel([lambda: _page(post, required=("BarcelonaPostPageTargetQuery", DOWNWARD))]
+                         + [lambda q=q: _extra_replies(post, q) for q in EXTRA_REPLY_PAGES])
+    data, target = pages[0]
+    info = _downward(data)
+    connections = [info.get("direct_replies") or {}] + [c for c in pages[1:] if c is not None]
+    replies, seen = [], set()
+    for connection in connections:
+        for thread in _reply_threads(connection):
+            if thread["id"] not in seen:
+                seen.add(thread["id"])
+                replies.append(thread)
+    # every variant still had more -> more exist; one that ran out lists all it filters for
+    has_more = all(P.page_info(c)[1] for c in connections)
     parsed = P.post(target)
     return {
         "post": parsed,
         "reply_count": (parsed.get("stats") or {}).get("reply_count"),
         "returned_reply_count": len(replies),
         "replies": replies,
-        "pinned_replies": pinned,
+        "pinned_replies": _reply_threads(info.get("pinned_replies")),
         "self_thread": P.thread_view_posts(info.get("self_thread")),
         "has_more": has_more,
         "has_unavailable_replies": P.to_bool(info.get("has_unavailable_replies")),

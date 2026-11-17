@@ -286,6 +286,39 @@ def test_post_page_replies_and_parents():
     assert [p["author"]["username"] for p in parents] == ["merab.dvalishvili"]
 
 
+def test_replies_merge_page_variants(monkeypatch):
+    from threads import posts
+    page = load("page_post.json")
+    edges = page["BarcelonaPostPageDownwardQuery"]["media"]["text_post_app_info"]["direct_replies"]["edges"]
+    assert len(edges) >= 3
+
+    def variant(kept, has_next):
+        data = json.loads(json.dumps(page))
+        direct = data["BarcelonaPostPageDownwardQuery"]["media"]["text_post_app_info"]["direct_replies"]
+        direct["edges"] = [edges[i] for i in kept]
+        direct["page_info"] = {"has_next_page": has_next, "end_cursor": "x"}
+        return data
+
+    variants = {"": variant([0], True), "?filter_type=unreplied_to": variant([0, 1], True),
+                "?sort_order=recent": variant([2, 1], True)}
+    paths = []
+
+    def fake_load(path, **_):
+        paths.append(path)
+        return variants[path[path.index("?"):] if "?" in path else ""], ""
+
+    monkeypatch.setattr(posts, "load", fake_load)
+    target_id = page["BarcelonaPostPageTargetQuery"]["media"]["pk"]
+    out = posts.get_replies(target_id)
+    code = refs.id_to_code(target_id)
+    assert sorted(paths) == sorted(f"/t/{code}{q}" for q in variants)
+    ids = [P.thread_view_posts(edges[i]["node"])[0]["id"] for i in (0, 1, 2)]
+    assert [r["id"] for r in out["replies"]] == ids          # default, then unreplied, then recent; no duplicates
+    assert out["returned_reply_count"] == 3 and out["has_more"] is True
+    variants["?sort_order=recent"] = variant([2, 1], False)
+    assert posts.get_replies(target_id)["has_more"] is False
+
+
 def test_tag_page_fixture():
     page = load("page_tag.json")
     assert discovery.tag_counts(page["og"])[0] == 2_400_000

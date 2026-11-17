@@ -120,10 +120,16 @@ def search_tag(tag):
     }
 
 
+FEED_PAGE_SIZE = 10
+
+
 def get_feed(country="US", cursor=None):
     """The logged-out "For you" feed for a country."""
     country = country or "US"   # an explicit empty ?country= validates to None
-    variables = dict(after=cursor, before=None, first=25, last=None, injected_media_ids=None,
+    # 2026-10-12: the feed queries now REJECT first > 15 ("execution error",
+    # which took /feed down; it used to clamp 25 to ~12). first=15 answers
+    # one page with no cursor; 10-12 paginate (10 -> 6+ pages, ~9-10 each).
+    variables = dict(after=cursor, before=None, first=FEED_PAGE_SIZE, last=None, injected_media_ids=None,
                      specified_country=country)
     name = "BarcelonaLoggedOutFeedPaginationQuery" if cursor else "BarcelonaLoggedOutFeedContainerQuery"
     try:

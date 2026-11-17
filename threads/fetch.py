@@ -33,9 +33,15 @@ Two upstream surfaces:
     empty app shell); an unknown tag renders an empty page.
 
 FALLBACK: a thread whose direct egress is refused (403 / 429 / HTML where
-JSON was expected) moves to a residential proxy exit
-(config.THREADS_FALLBACK_PROXY_COUNTRY) for THREADS_DIRECT_COOLDOWN
-seconds. If residential exits start being challenged too, the next step is
+JSON was expected) moves one fallback step down for THREADS_DIRECT_COOLDOWN
+seconds: since 2026-11-11 first to the shared gateway
+(config.THREADS_FALLBACK_EXIT = "gateway", exit_gateway.py: a fresh gateway address
+on nearly every request; the numbers are in config.py's Threads block),
+and only when that is refused too to a residential proxy exit
+(config.THREADS_FALLBACK_PROXY_COUNTRY). A call the gateway keeps failing
+WITHOUT a refusal (the gateway's own errors, a timeout, 5xx, an "execution
+error") makes its last retry on the residential exit, for that call only.
+If residential exits start being challenged too, the next step is
 the patchright pattern (g2 pool): warm a Chrome on https://www.threads.com/
 and run these same POSTs through the in-page fetch. Not built: dead code
 while plain HTTP works.
@@ -49,6 +55,7 @@ Failure taxonomy (scraper_errors, mapped to HTTP by route_glue):
   ThreadsNotFound       unknown user / post / tag                 — never retried
 """
 import json
+import fastjson
 import os
 import secrets
 import string
@@ -61,9 +68,11 @@ from urllib.parse import urlparse
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import config
+import egress
 from scraper_errors import BadRequest, Blocked, NotFound, UpstreamError
 
 from .queries import QUERIES, variables_for
+from scraper_utils import debug, fanout, sessions
 
 SITE = "https://www.threads.com"
 GRAPHQL_URL = SITE + "/graphql/query"
@@ -79,7 +88,7 @@ FANOUT_WORKERS = 4
 
 PAGE_HEADERS = {
     "accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
-    "accept-language": "en-US,en;q=0.9",
+    "accept-language": egress.site_accept_language("threads"),
     "sec-fetch-dest": "document",
     "sec-fetch-mode": "navigate",
     "sec-fetch-site": "none",
@@ -110,8 +119,11 @@ class ThreadsNotFound(NotFound):
 
 
 # ---- sessions --------------------------------------------------------------------
-# One curl session per worker thread (a curl handle must not be shared across
-# threads), each with its own random csrftoken/lsd pair.
+# One session per worker thread (a curl handle must not be shared across
+# threads; egress.new_session: curl_cffi, or the gateway exit's look-alike),
+# each with its own random csrftoken/lsd pair. A thread whose direct egress
+# was refused moves down the fallback steps (the gateway exit, then a
+# residential exit) until `proxy_until`, then goes back to direct.
 _local = threading.local()
 _TOKEN_CHARS = string.ascii_letters + string.digits
 
@@ -120,19 +132,34 @@ def _token(n):
     return "".join(secrets.choice(_TOKEN_CHARS) for _ in range(n))
 
 
+def _gateway_step(step):
+    """True when fallback step `step` is the gateway exit with another exit
+    configured behind it."""
+    exits = config.threads_fallback_exits()
+    return 0 < step < len(exits) and bool(config.gateway_exit(exits[step - 1]))
+
+
+def _step():
+    """This thread's fallback step: 0 = the configured exit (the server's
+    own IP), 1, 2 = config.threads_fallback_proxy(step) while its cooldown
+    runs; one step past the gateway for the last retry of a call the
+    gateway keeps failing (_retrying)."""
+    step = getattr(_local, "step", 1) if getattr(_local, "proxy_until", 0) > time.time() else 0
+    if getattr(_local, "past_gateway", False) and _gateway_step(step):
+        step += 1
+    return step
+
+
 def _session():
     sess = getattr(_local, "session", None)
-    via_proxy = getattr(_local, "proxy_until", 0) > time.time()
-    if sess is not None and getattr(sess, "_th_proxied", False) != via_proxy:
+    step = _step()
+    if sess is not None and getattr(sess, "_th_step", 0) != step:
         _drop_session()
         sess = None
     if sess is None:
-        from curl_cffi import requests as curl_requests
-        sess = curl_requests.Session(impersonate=IMPERSONATE)
-        proxy = config.threads_proxy() or (config.threads_fallback_proxy() if via_proxy else None)
-        if proxy:
-            sess.proxies = {"http": proxy, "https": proxy}
-        sess._th_proxied = via_proxy
+        proxy = config.threads_proxy() or (config.threads_fallback_proxy(step) if step else None)
+        sess = egress.new_session(proxy, impersonate=IMPERSONATE)     # None, a proxy URL, or the gateway exit ("gateway")
+        sess._th_step = step
         sess._th_csrf = _token(32)
         sess._th_lsd = "AV" + _token(9)
         sess.cookies.set("csrftoken", sess._th_csrf, domain=".threads.com")
@@ -141,38 +168,49 @@ def _session():
 
 
 def _drop_session():
-    sess = getattr(_local, "session", None)
-    _local.session = None
-    if sess is not None:
-        try:
-            sess.close()
-        except Exception:
-            pass
+    sessions.drop(_local)
 
 
 def _escalate():
     """Direct egress (or the current exit) was refused: run this thread
-    through a fresh residential exit for a while (no fallback configured =
-    just rebuild the session with new tokens)."""
-    if config.threads_fallback_proxy() is not None:
+    through a fresh exit of the next fallback step for a while (own IP ->
+    the gateway exit -> residential; on the last step it stays there on a
+    fresh exit). No fallback configured = just rebuild the session with new
+    tokens."""
+    exits = config.threads_fallback_exits()
+    own = _step()
+    if getattr(_local, "past_gateway", False):
+        _local.past_gateway = False
+        if _step() < own:
+            # the refused exit was the residential one this call borrowed for
+            # its last retry: no verdict on the thread's own step (the gateway)
+            _drop_session()
+            return
+    step = min(own + 1, len(exits))
+    if step:
+        if any(config.gateway_exit(e) for e in exits):     # how often each step is refused is the number to watch
+            print(f"threads: exit refused, thread on fallback step {step} ({exits[step - 1]}) "
+                  f"for {config.THREADS_DIRECT_COOLDOWN} s")
+        _local.step = step
         _local.proxy_until = time.time() + config.THREADS_DIRECT_COOLDOWN
     _drop_session()
 
 
 def dump_debug(name, text):
     """Write a raw response to $THREADS_DEBUG_DIR/<name>.txt."""
-    dbg = os.environ.get("THREADS_DEBUG_DIR", "")
-    if dbg and text:
-        try:
-            os.makedirs(dbg, exist_ok=True)
-            with open(os.path.join(dbg, name + ".txt"), "w") as f:
-                f.write(text)
-        except OSError:
-            pass
+    debug.dump("THREADS_DEBUG_DIR", name, text)
 
 
 def _retrying(fn, no_retry=()):
+    """Run fn() up to config.MAX_RETRIES times. A refusal (ThreadsBlocked)
+    moves the thread one fallback step down; other upstream errors rebuild
+    the session. While the thread is on the gateway exit step the LAST retry
+    of the call rides the next step (the residential exit), for that call
+    only: the gateway's own errors (its throttle, its 29 s timeout) and an
+    "execution error" are no verdict on the exit, so they cost latency, not
+    the call, and must not park the thread on the paid proxy."""
     last = None
+    _local.past_gateway = False       # a new call starts on the thread's own step again
     for attempt in range(1, config.MAX_RETRIES + 1):
         try:
             return fn()
@@ -183,6 +221,8 @@ def _retrying(fn, no_retry=()):
             _escalate()
         except ThreadsUpstreamError as e:
             last = e
+            if attempt + 1 == config.MAX_RETRIES and _gateway_step(_step()):
+                _local.past_gateway = True
             _drop_session()
         if attempt < config.MAX_RETRIES:
             time.sleep(config.RETRY_BACKOFF * attempt)
@@ -224,7 +264,7 @@ def graphql(name, retry_execution_errors=True, **variables):
         body["lsd"] = sess._th_lsd
         headers = {
             "accept": "*/*",
-            "accept-language": "en-US,en;q=0.9",
+            "accept-language": egress.site_accept_language("threads"),
             "content-type": "application/x-www-form-urlencoded",
             "origin": SITE,
             "referer": SITE + "/",
@@ -255,7 +295,7 @@ def graphql(name, retry_execution_errors=True, **variables):
             dump_debug(f"nonjson_{name}", text)
             raise ThreadsBlocked(f"{name} returned a non-JSON body")
         try:
-            payload = json.loads(text)
+            payload = fastjson.loads(text)
         except ValueError:
             dump_debug(f"badjson_{name}", text)
             raise ThreadsUpstreamError(f"could not parse JSON from {name}")
@@ -318,13 +358,7 @@ def get_page(path, *, label):
 def run_parallel(fns):
     """Run zero-arg callables in parallel; results align with `fns`.
     Exceptions propagate from the first failing call."""
-    if not fns:
-        return []
-    if len(fns) == 1:
-        return [fns[0]()]
-    with ThreadPoolExecutor(max_workers=min(FANOUT_WORKERS, len(fns))) as ex:
-        futures = [ex.submit(fn) for fn in fns]
-        return [f.result() for f in futures]
+    return fanout.per_call(fns, FANOUT_WORKERS)
 
 
 if __name__ == "__main__":
